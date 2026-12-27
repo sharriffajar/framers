@@ -461,8 +461,22 @@ impl SideData {
         }
     }
 
+    pub fn encoded_payload_len(&self) -> usize {
+        match self {
+            Self::MasteringDisplayMetadata(_) => 1 + 10 * 16,
+            Self::ContentLightLevel(_) => 8,
+            Self::DisplayMatrix(_) => 9 * 4,
+            Self::Timecode(_) => 5 + 16,
+            Self::A53ClosedCaptions(cc) => 4 + cc.data.len(),
+            Self::IccProfile(icc) => 4 + icc.data.len(),
+            Self::ColorInfo(_) => 4,
+            Self::SphericalMapping(_) => 1 + 3 * 8 + 5 * 4,
+            Self::UserData(ud) => 16 + 4 + ud.payload.len(),
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_payload_len());
         self.encode_payload(&mut out);
         out
     }
@@ -817,18 +831,22 @@ impl SideDataMap {
     /// Serializes all side data entries into a CRC32-protected binary packet.
     /// Format: `[FRSD:4][version:1][count:2 LE]([kind:1][len:4 LE][payload:len])*[crc32:4 LE]`
     pub fn serialize(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(11 + self.entries.len() * 32);
+        let mut total_len = 11usize;
+        for item in self.entries.values() {
+            total_len += 5 + item.encoded_payload_len();
+        }
+        let mut buf = Vec::with_capacity(total_len);
         buf.extend_from_slice(&SIDE_DATA_MAGIC);
         buf.push(SIDE_DATA_VERSION);
         buf.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
 
-        let mut payload = Vec::new();
         for (&kind, item) in &self.entries {
-            payload.clear();
-            item.encode_payload(&mut payload);
+            let payload_len = item.encoded_payload_len();
             buf.push(kind as u8);
-            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&payload);
+            buf.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            let start = buf.len();
+            item.encode_payload(&mut buf);
+            debug_assert_eq!(buf.len() - start, payload_len);
         }
 
         let crc = crc32_ieee(&buf);
@@ -916,14 +934,17 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
+    #[inline]
     fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
+    #[inline]
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or(Error::UnexpectedEof)?;
         if end > self.data.len() {
@@ -934,25 +955,30 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    #[inline]
     fn read_u8(&mut self) -> Result<u8> {
         Ok(self.read_bytes(1)?[0])
     }
 
+    #[inline]
     fn read_u16(&mut self) -> Result<u16> {
         let b = self.read_bytes(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
+    #[inline]
     fn read_u32(&mut self) -> Result<u32> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn read_i32(&mut self) -> Result<i32> {
         let b = self.read_bytes(4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn read_i64(&mut self) -> Result<i64> {
         let b = self.read_bytes(8)?;
         Ok(i64::from_le_bytes([
@@ -960,6 +986,7 @@ impl<'a> Reader<'a> {
         ]))
     }
 
+    #[inline]
     fn read_f64(&mut self) -> Result<f64> {
         let b = self.read_bytes(8)?;
         Ok(f64::from_le_bytes([
@@ -967,6 +994,7 @@ impl<'a> Reader<'a> {
         ]))
     }
 
+    #[inline]
     fn read_rational(&mut self) -> Result<Rational> {
         let num = self.read_i64()?;
         let den = self.read_i64()?;
@@ -974,17 +1002,58 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
+const CRC32_POLY: u32 = 0xedb8_8320;
+
+const fn make_crc32_slice4_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
+                crc = (crc >> 1) ^ CRC32_POLY;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+static CRC32_TABLES: [[u32; 256]; 4] = make_crc32_slice4_tables();
+
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let t0 = &CRC32_TABLES[0];
+    let t1 = &CRC32_TABLES[1];
+    let t2 = &CRC32_TABLES[2];
+    let t3 = &CRC32_TABLES[3];
+
+    let mut crc: u32 = 0xffff_ffff;
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc ^= word;
+        crc = t3[(crc & 0xff) as usize]
+            ^ t2[((crc >> 8) & 0xff) as usize]
+            ^ t1[((crc >> 16) & 0xff) as usize]
+            ^ t0[(crc >> 24) as usize];
+    }
+    for &byte in chunks.remainder() {
+        crc = (crc >> 8) ^ t0[((crc ^ byte as u32) & 0xff) as usize];
     }
     !crc
 }

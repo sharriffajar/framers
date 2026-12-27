@@ -202,7 +202,7 @@ fn bench_side_data() {
 fn fuzz_side_data_and_layouts() {
     let mut rng = XorShift64(0xDEAD_BEEF_CAFE_BABE);
     let seed = build_sample_side_data().serialize();
-    let iterations = 30_000usize;
+    let iterations = 40_000usize;
     let mut rejected = 0usize;
     let mut accepted = 0usize;
 
@@ -237,11 +237,25 @@ fn fuzz_side_data_and_layouts() {
             v
         };
 
-        // Also fuzz layout overflow guards
-        if i % 10 == 0 {
-            let w = (rng.next_u64() as u32) | ((i & 1) as u32 * (MAX_DIMENSION + 1));
-            let h = rng.next_u64() as u32;
-            let align = 1usize << rng.next_usize(14);
+        // Also fuzz layout overflow guards (including 0, i32::MAX, u32::MAX, bad align)
+        if i % 8 == 0 {
+            let w = match i % 40 {
+                0 => 0,
+                8 => i32::MAX as u32,
+                16 => u32::MAX,
+                24 => (rng.next_u64() as u32) | 1,
+                _ => (rng.next_u64() as u32) | ((i & 1) as u32 * (MAX_DIMENSION + 1)),
+            };
+            let h = match i % 32 {
+                0 => 0,
+                8 => u32::MAX,
+                _ => rng.next_u64() as u32,
+            };
+            let align = match i % 24 {
+                0 => 0,
+                8 => 3,
+                _ => 1usize << rng.next_usize(14),
+            };
             let fmt = PixelFormat::ALL[rng.next_usize(PixelFormat::ALL.len())];
             let _ = compute_video_layout(w, h, fmt, align);
         }

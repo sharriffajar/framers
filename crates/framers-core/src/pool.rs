@@ -140,35 +140,49 @@ impl BufferPool {
         self.max_capacity
     }
 
+    #[inline]
     pub fn acquire(&mut self) -> Result<(PoolHandle, BufferRef)> {
         if let Some(index) = self.free_list.pop() {
-            let slot = &mut self.slots[index as usize];
+            let Some(slot) = self.slots.get_mut(index as usize) else {
+                self.rejected_invalid += 1;
+                return Err(Error::InvalidPoolHandle {
+                    index,
+                    generation: 0,
+                });
+            };
             debug_assert!(!slot.in_use);
             let generation = slot.generation.wrapping_add(1).max(1);
             slot.generation = generation;
             slot.in_use = true;
 
-            let buf = match slot.buffer.take() {
-                Some(b) if b.is_unique() && b.len() == self.buffer_size => {
-                    self.reuse_hits += 1;
-                    b
-                }
-                _ => {
-                    self.fresh_allocs += 1;
-                    BufferRef::allocate(self.buffer_size, self.alignment)?
-                }
+            let buf = if let Some(b) = slot.buffer.take() {
+                debug_assert!(b.is_unique());
+                debug_assert_eq!(b.len(), self.buffer_size);
+                debug_assert_eq!(b.alignment(), self.alignment);
+                self.reuse_hits += 1;
+                b
+            } else {
+                self.fresh_allocs += 1;
+                BufferRef::allocate(self.buffer_size, self.alignment)?
             };
 
             self.in_use += 1;
             self.total_acquires += 1;
-            let handle = PoolHandle {
-                pool_id: self.pool_id,
-                index,
-                generation,
-            };
-            return Ok((handle, buf));
+            return Ok((
+                PoolHandle {
+                    pool_id: self.pool_id,
+                    index,
+                    generation,
+                },
+                buf,
+            ));
         }
 
+        self.acquire_new_slot()
+    }
+
+    #[cold]
+    fn acquire_new_slot(&mut self) -> Result<(PoolHandle, BufferRef)> {
         if self.slots.len() >= self.max_capacity {
             self.oom_rejections += 1;
             return Err(Error::PoolExhausted {
@@ -198,6 +212,7 @@ impl BufferPool {
         ))
     }
 
+    #[inline]
     pub fn release(&mut self, handle: PoolHandle, buffer: BufferRef) -> Result<()> {
         if handle.pool_id != self.pool_id {
             self.rejected_invalid += 1;
@@ -206,14 +221,13 @@ impl BufferPool {
                 got: handle.pool_id,
             });
         }
-        let idx = handle.index as usize;
-        if idx >= self.slots.len() {
+        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
             self.rejected_invalid += 1;
             return Err(Error::InvalidPoolHandle {
                 index: handle.index,
                 generation: handle.generation,
             });
-        }
+        };
         if buffer.len() != self.buffer_size {
             self.rejected_invalid += 1;
             return Err(Error::InvalidBufferSize {
@@ -221,8 +235,6 @@ impl BufferPool {
                 got: buffer.len(),
             });
         }
-
-        let slot = &mut self.slots[idx];
         if !slot.in_use {
             self.rejected_double_free += 1;
             return Err(Error::DoubleFreePoolHandle {
