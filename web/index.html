@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>framers: AVFrame, Buffer Pool &amp; HDR Side Data</title>
+  <style>
+    :root {
+      --bg: #070709;
+      --panel: #101016;
+      --border: #23232f;
+      --text: #e6e6ef;
+      --muted: #8b8ba0;
+      --accent: #6c8cff;
+      --ok: #34d399;
+      --warn: #f59e0b;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: 20px; letter-spacing: 0.02em; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    h2 { margin: 0 0 12px; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-top: 8px; }
+    input, select {
+      width: 100%;
+      margin-top: 4px;
+      padding: 8px 10px;
+      background: #0b0b10;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      font-size: 13px;
+    }
+    .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    button {
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #171722;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.primary { border-color: var(--accent); color: var(--accent); }
+    button:hover { background: #1f1f2d; }
+    .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .stat { background: #0b0b10; border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+    .stat span { display: block; color: var(--muted); font-size: 11px; }
+    .slots { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+    .slot { width: 22px; height: 22px; border-radius: 4px; border: 1px solid var(--border); background: #0b0b10; }
+    .slot.free { background: rgba(52, 211, 153, 0.25); border-color: var(--ok); }
+    .slot.used { background: rgba(108, 140, 255, 0.45); border-color: var(--accent); }
+    pre {
+      margin: 12px 0 0;
+      padding: 12px;
+      background: #0b0b10;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+      overflow: auto;
+      max-height: 280px;
+      color: #c7d2fe;
+    }
+    #status { font-size: 12px; color: var(--ok); }
+    #status.err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>framers</h1>
+        <div class="sub">Pure-Rust AVFrame, Buffer Pool &amp; HDR Side Data Engine (WASM)</div>
+      </div>
+      <div id="status">Loading framers_web.wasm...</div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Buffer Pool Simulator</h2>
+        <label>Format
+          <select id="fmt">
+            <option value="0">YUV420P</option>
+            <option value="1">YUV422P</option>
+            <option value="2">YUV444P</option>
+            <option value="3">NV12</option>
+            <option value="4">P010LE</option>
+            <option value="5">RGB24</option>
+            <option value="6">RGBA8</option>
+            <option value="7">RGBAF32</option>
+          </select>
+        </label>
+        <div class="row">
+          <button id="initPool" class="primary">Init Pool (8 slots, 1920x1080)</button>
+          <button id="acq">Acquire</button>
+          <button id="rel">Release</button>
+        </div>
+        <div id="slots" class="slots"></div>
+        <div id="stats" class="stats"></div>
+      </section>
+
+      <section class="card">
+        <h2>HDR Side Data Inspector</h2>
+        <label>MaxCLL (cd/m^2)
+          <input id="maxCll" type="number" value="1000" min="0" max="10000" />
+        </label>
+        <label>MaxFALL (cd/m^2)
+          <input id="maxFall" type="number" value="400" min="0" max="10000" />
+        </label>
+        <label>Display Matrix Rotation (degrees)
+          <input id="rot" type="number" value="90" min="-180" max="180" />
+        </label>
+        <div class="row">
+          <button id="genJson" class="primary">Serialize Side Data JSON</button>
+        </div>
+        <pre id="jsonOut">[]</pre>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    let wasm = null;
+    const statusEl = document.getElementById('status');
+    const slotsEl = document.getElementById('slots');
+    const statsEl = document.getElementById('stats');
+    const jsonOut = document.getElementById('jsonOut');
+
+    function renderStats() {
+      if (!wasm) return;
+      const cap = wasm.web_pool_stat(0);
+      const max = wasm.web_pool_stat(1);
+      const used = wasm.web_pool_stat(2);
+      const free = wasm.web_pool_stat(3);
+      const acq = wasm.web_pool_stat(4);
+      const hits = wasm.web_pool_stat(5);
+      const allocs = wasm.web_pool_stat(6);
+      const oom = wasm.web_pool_stat(7);
+      const pct = acq ? ((hits / acq) * 100).toFixed(1) : '0.0';
+
+      statsEl.innerHTML = [
+        ['Capacity', `${cap} / ${max}`],
+        ['In Use / Free', `${used} / ${free}`],
+        ['Reuse Hits', `${hits} (${pct}%)`],
+        ['Fresh Allocs / OOM', `${allocs} / ${oom}`],
+      ].map(([k, v]) => `<div class="stat"><span>${k}</span>${v}</div>`).join('');
+
+      slotsEl.innerHTML = '';
+      for (let i = 0; i < max; i++) {
+        const div = document.createElement('div');
+        div.className = 'slot ' + (i < used ? 'used' : (i < used + free ? 'free' : ''));
+        slotsEl.appendChild(div);
+      }
+    }
+
+    function updateJson() {
+      if (!wasm) return;
+      const cll = Number(document.getElementById('maxCll').value) || 0;
+      const fall = Number(document.getElementById('maxFall').value) || 0;
+      const rot = Number(document.getElementById('rot').value) || 0;
+      wasm.web_build_hdr_json(cll, fall, rot);
+      const ptr = wasm.web_json_ptr();
+      const len = wasm.web_json_len();
+      const bytes = new Uint8Array(wasm.memory.buffer, ptr, len);
+      const raw = new TextDecoder().decode(bytes);
+      try {
+        jsonOut.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+      } catch {
+        jsonOut.textContent = raw;
+      }
+    }
+
+    async function boot() {
+      try {
+        const resp = await fetch('framers_web.wasm');
+        const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+        wasm = instance.exports;
+        statusEl.textContent = 'WASM ready';
+        wasm.web_pool_init(8, 1920, 1080, Number(document.getElementById('fmt').value));
+        renderStats();
+        updateJson();
+      } catch (err) {
+        statusEl.textContent = 'WASM load error: ' + err;
+        statusEl.className = 'err';
+      }
+    }
+
+    document.getElementById('initPool').onclick = () => {
+      if (!wasm) return;
+      wasm.web_pool_init(8, 1920, 1080, Number(document.getElementById('fmt').value));
+      renderStats();
+    };
+    document.getElementById('acq').onclick = () => {
+      if (!wasm) return;
+      wasm.web_pool_acquire();
+      renderStats();
+    };
+    document.getElementById('rel').onclick = () => {
+      if (!wasm) return;
+      wasm.web_pool_release();
+      renderStats();
+    };
+    document.getElementById('genJson').onclick = updateJson;
+
+    boot();
+  </script>
+</body>
+</html>

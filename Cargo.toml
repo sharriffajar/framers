@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/framers-core",
+    "crates/framers",
+    "crates/framers-capi",
+    "crates/framers-diff-test",
+    "crates/framers-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["framers contributors"]
+repository = "https://example.invalid/framers"
+rust-version = "1.75"
+
+[workspace.lints.rust]
+missing_docs = "allow"
+unreachable_pub = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

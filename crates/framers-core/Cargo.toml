@@ -1,0 +1,9 @@
+[package]
+name = "framers-core"
+description = "Clean-room, zero-dependency AVFrame, Buffer Pool, and HDR Side Data core engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

@@ -1,0 +1,11 @@
+[package]
+name = "framers-diff-test"
+description = "Stress benchmark, pool invariant tests, HDR round-trip, and fuzz suite for framers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+framers-core = { path = "../framers-core" }
+framers = { path = "../framers" }

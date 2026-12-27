@@ -1,0 +1,14 @@
+[package]
+name = "framers-capi"
+description = "C ABI shared library for framers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "framers"
+crate-type = ["cdylib"]
+
+[dependencies]
+framers-core = { path = "../framers-core" }
